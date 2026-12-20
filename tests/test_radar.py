@@ -1,8 +1,11 @@
+import json
 import math
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
 import numpy as np
 
@@ -12,7 +15,14 @@ import radar as R  # noqa: E402
 
 class TestConfig(unittest.TestCase):
     def test_preset_cells(self):
-        expected = {"small": 65_536, "1m": 1_048_576, "10m": 16_777_216, "100m": 134_217_728}
+        expected = {
+            "small": 65_536,
+            "1m": 1_048_576,
+            "10m": 16_777_216,
+            "100m": 134_217_728,
+            "1b": 1_073_741_824,
+            "10b": 10_737_418_240,
+        }
         for name, cells in expected.items():
             cfg = R.make_config(name)
             self.assertEqual(cfg.cells, cells, name)
@@ -20,6 +30,19 @@ class TestConfig(unittest.TestCase):
             self.assertLessEqual(cfg.n_vaz, cfg.n_az_fft)
             self.assertLessEqual(cfg.n_vel, cfg.n_el_fft)
             self.assertEqual(cfg.n_doppler_fft, cfg.n_chirps)
+
+    def test_tile_plans_under_2gb_vram(self):
+        for name in ("100m", "1b", "10b"):
+            cfg = R.make_config(name)
+            plan = R.estimate_tile_plan(cfg, "cuda")
+            self.assertGreaterEqual(plan["tile_rows"], 1)
+            self.assertLess(plan["est_peak_bytes"], 2 * 1024 ** 3, name)
+            self.assertEqual(plan["n_tiles"], math.ceil(cfg.n_range_fft / plan["tile_rows"]))
+
+    def test_tile_range_override(self):
+        cfg = R.make_config("1b", tile_range=16)
+        self.assertEqual(R.estimate_tile_plan(cfg, "cuda")["tile_rows"], 16)
+        self.assertEqual(R.estimate_tile_plan(cfg, "cpu")["tile_rows"], 16)
 
     def test_virtual_array_filled_rectangle(self):
         for name in R.PRESETS:
@@ -43,7 +66,6 @@ class TestSynthesis(unittest.TestCase):
         raw = R.CubeSynthesizer(cfg).synthesize([t], 0.0, 0)
         self.assertEqual(raw.shape, (cfg.n_chirps * cfg.n_tx, cfg.n_rx, cfg.n_adc))
         self.assertEqual(raw.dtype, np.complex64)
-        # amplitude follows radar equation: sqrt(RCS)/R^2
         amp = 10 ** (20.0 / 20) / 50.0 ** 2
         self.assertAlmostEqual(float(np.abs(raw).max()), amp, places=6)
 
@@ -59,12 +81,19 @@ class TestSynthesis(unittest.TestCase):
         pc, _, _, _ = R.Engine(cfg).run(raw, peak_pick=False)
         self.assertGreater(len(pc), 100)
 
+    def test_streaming_dense_generator(self):
+        cfg = R.make_config("small", tile_range=12)
+        slab_fn = R.make_streaming_dense_generator(cfg, n_scatterers=150, device="cpu", seed=5)
+        pc, stats, _ = R.Engine(cfg).process_streaming(slab_fn, peak_pick=False)
+        self.assertGreater(len(pc), 20)
+        self.assertEqual(stats["tile_rows"], 12)
+        self.assertEqual(stats["n_tiles"], math.ceil(cfg.n_range_fft / 12))
+
 
 class TestDSP(unittest.TestCase):
     def test_cfar_alpha_formula(self):
         n, pfa = 100, 1e-4
         self.assertAlmostEqual(R.cfar_alpha(n, pfa), n * (pfa ** (-1 / n) - 1))
-        # alpha decreases as pfa grows
         self.assertGreater(R.cfar_alpha(n, 1e-6), R.cfar_alpha(n, 1e-3))
 
     def test_box_sum_matches_bruteforce(self):
@@ -81,7 +110,6 @@ class TestDSP(unittest.TestCase):
             np.testing.assert_allclose(out[i], ref)
 
     def test_parabolic_interp(self):
-        # symmetric peak -> zero offset; skewed -> shift toward larger neighbour
         self.assertAlmostEqual(float(R.parabolic(np.array(1.0), np.array(3.0), np.array(1.0))), 0.0)
         self.assertGreater(float(R.parabolic(np.array(1.0), np.array(3.0), np.array(2.0))), 0.0)
 
@@ -109,6 +137,24 @@ class TestDSP(unittest.TestCase):
         self.assertLess(sb["tile_rows"], cfg.n_range_fft)
         self.assertLess(float(np.max(np.abs(pa - pb))), 1e-5)
 
+    def test_streaming_cfar_exact_parity(self):
+        res = R.check_tiled_cfar_parity("cpu")
+        self.assertTrue(res["passed"], res)
+        self.assertTrue(res["indices_identical"])
+        self.assertEqual(res["max_field_diff"], 0.0)
+
+    def test_clean_sidelobe_cancellation(self):
+        res = R.check_clean_sidelobe_cancellation("cpu")
+        self.assertTrue(res["passed"], res)
+        self.assertTrue(res["weak_target_recovered"])
+        self.assertEqual(res["clean_detections"], 2)
+
+    def test_sar_coherent_stacking(self):
+        res = R.check_sar_coherent_stacking("cpu")
+        self.assertTrue(res["passed"], res)
+        self.assertAlmostEqual(res["measured_gain_db"], res["theoretical_gain_db"], delta=2.0)
+        self.assertGreater(res["sar_az_fft_expanded"], 8)
+
     def test_input_cube_roundtrip(self):
         cfg = R.make_config("small")
         raw = R.CubeSynthesizer(cfg).synthesize([R.target_from_spherical(70, 0, 0, 0, 20)], 1e-3, 0)
@@ -121,7 +167,21 @@ class TestDSP(unittest.TestCase):
             np.testing.assert_array_equal(R.load_cube(p2), raw)
 
 
-class TestOutputAndUtils(unittest.TestCase):
+class TestCLIAndUtils(unittest.TestCase):
+    def test_cli_flags_json(self):
+        for argv in (
+            ["--preset", "10b", "--info"],
+            ["--preset", "small", "--benchmark", "--clean", "--clean-iters", "32", "--clean-gain", "0.7", "--json"],
+            ["--preset", "small", "--benchmark", "--sar-frames", "4", "--json"],
+            ["--preset", "small", "--benchmark", "--streaming", "--tile-range", "16", "--scatterers", "100", "--json"],
+        ):
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = R.main(argv)
+            self.assertEqual(rc, 0, argv)
+            data = json.loads(buf.getvalue())
+            self.assertIsInstance(data, dict)
+
     def test_ply_roundtrip(self):
         n = 50
         rng = np.random.default_rng(0)

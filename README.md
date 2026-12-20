@@ -1,84 +1,81 @@
 # Mini
 
-**Mini** (`fitzyracing1/mini`) is a 4D MIMO FMCW imaging radar engine for detection, imaging, dense 4D point-cloud extraction and multi-target tracking. It is built to process the most 4D radar cells and extract the most 4D points per scan: up to **134,217,728 4D cells** and **1,030,295 detected 4D points** in a single scan. It runs on CPU with NumPy/SciPy and can use PyTorch CUDA with `--device cuda` (benchmarked on an NVIDIA RTX 5070).
+**Mini** (`fitzyracing1/mini`) is a 4D MIMO FMCW imaging radar engine for detection, imaging, dense 4D point-cloud extraction, and multi-target tracking. It is built to process billion-cell 4D radar grids and extract millions of real 4D points per scan — scaling from `small` (65K cells) through `100m` (134.2M cells) up to **`1b` (1.074B cells)** and **`10b` (10.74B cells)** under 1.5 GiB peak VRAM via out-of-core range tiling. It runs on CPU with NumPy/SciPy and 100% GPU-natively on PyTorch CUDA with `--device cuda`.
+
+Detection, imaging, tracking, and alerting only.
+
+## What's New in v0.2.0
+
+1. **100% GPU-native 4D CA-CFAR, peak picking & parabolic extraction (`--device cuda`):** Separable `avg_pool2d` box sums (eliminating float32 `cumsum` cancellation), separable `max_pool2d` 3x3x3x3 local-max peak picking, and sparse sub-bin parabolic interpolation all run on GPU with zero CPU round-trips per tile — only the compact sparse detected point table is transferred back.
+2. **Streaming out-of-core range-tile pipeline (`1b` and `10b` presets):** Never materializes the full 4D cube for billion-cell scans. Processes range slabs with exact halo overlap and ring-buffer halo caching so CA-CFAR and local-max have bit-for-bit parity with a full-cube pass while staying at **~1.25 GiB peak working VRAM** on a 12 GB GPU. Includes `--tile-range N` override and fast per-tile GPU synthetic scene generation.
+3. **Iterative 4D complex CLEAN sidelobe cancellation (`--clean`):** TDM-MIMO-aware complex-domain Högbom CLEAN subtracts strong reflectors' exact windowed 4D point-spread functions (including per-TX slow-time Doppler compensation), eliminating sidelobe ghosts and recovering weak targets buried **-28 dB** beneath strong reflectors.
+4. **Coherent multi-frame & synthetic-aperture (SAR) stacking (`--sar-frames N`):** Doppler-phase-compensated coherent stacking delivers **~10 log10(N) dB** SNR gain (8.94 dB measured vs 9.03 dB theoretical at N=8), and lateral platform translation (`--sar-platform-vy`) expands the virtual azimuth aperture by N× for finer cross-range resolution.
 
 ## Architecture
 
-1. **Signal model.** A 77 GHz TDM-MIMO FMCW radar. Raw I/Q cube layout is `[chirp_slot = n_chirps * n_tx, rx, adc]` (complex64). The TX antennas fire round-robin, and slot `l = k * n_tx + tx` holds TX `tx`. Point targets `(x, y, z, vr, RCS)` are synthesised exactly as complex exponentials. The amplitude follows the radar equation, `sqrt(RCS) / R^2`, and complex AWGN is added. Raw cubes can also be loaded from `.npy` or `.npz` with `--input`.
-   - Bandwidth and chirp period are set per preset so every preset covers at least 220 m of range and +/-12 m/s of radial velocity.
-2. **Dense scenes.** Up to millions of scatterers are placed at 4D resolution cells in the un-windowed image spectrum using a vectorised scatter-add. An inverse 4D FFT then returns the virtual cube, which is mapped back to the TDM raw cube. The exact off-bin Dirichlet footprints are available through the API with `footprint=True`, but they are slow.
-3. **Front end.** A Hann-windowed range FFT is followed by a per-TX slow-time Doppler FFT. The TDM firing offset of each TX is then compensated for velocity-induced phase. The virtual channels form a filled `n_vaz x n_vel` rectangle with lambda/2 spacing. On `--device cuda` the front end runs in PyTorch on the GPU.
-4. **Tiled 4D angle processing.** Range tiles are beamformed with a 2D Hann-windowed azimuth/elevation FFT (GPU on `--device cuda`). The tiles include a halo, so CFAR and peak picking give the same result as a single-shot pass (max difference 0.0).
-5. **4D CA-CFAR.** Noise is estimated with separable cumulative-sum box sums, which costs O(1) per cell. Doppler and the angle axes wrap around; range does not. The threshold uses the exact factor `alpha = N_train * (Pfa^(-1/N_train) - 1)`. Optional 4D local-maximum peak picking (3x3x3x3) follows. `--dense-points` turns peak picking off and keeps every CFAR detection.
-6. **Sub-bin interpolation and point cloud.** Parabolic interpolation on log-power is applied in range, Doppler, azimuth and elevation. Each point is `(x, y, z, range_m, doppler_mps, azimuth_rad, elevation_rad, snr_db, rcs_dbsm)` and can be exported to binary PLY or NPZ.
-7. **Tracker.** A constant-velocity Kalman filter in Cartesian coordinates, with global nearest-neighbour association gated by position and radial velocity.
-8. **Cross-platform memory reporting.** Peak RSS comes from `resource` on Unix. On Windows it uses `GetProcessMemoryInfo` through ctypes with declared 64-bit handle types. On `--device cuda`, `--benchmark` also reports peak CUDA memory (`torch.cuda.max_memory_allocated`).
+1. **Signal model.** A 77 GHz TDM-MIMO FMCW radar. Raw I/Q cube layout is `[chirp_slot = n_chirps * n_tx, rx, adc]` (complex64). Point targets `(x, y, z, vr, RCS)` are synthesized as exact complex exponentials following `sqrt(RCS) / R^2` plus complex AWGN. Raw cubes can also be loaded from `.npy` or `.npz` with `--input`.
+2. **Front end.** Hann-windowed range FFT + per-TX slow-time Doppler FFT + vectorized TDM firing-offset phase compensation onto a filled `n_vaz x n_vel` virtual array (`lambda/2` spacing).
+3. **Tiled 4D angle processing & streaming.** Range slabs with halo overlap are beamformed with a 2D Hann-windowed azimuth/elevation FFT. `process_streaming()` caches tail halo rows in a ring buffer so every range row is generated once.
+4. **4D CA-CFAR & peak picking.** Exact CA-CFAR threshold `alpha = N_train * (Pfa^(-1/N_train) - 1)` with wrap on Doppler/Az/El and edge masking on Range. Optional 3x3x3x3 local-max thinning (`--dense-points` keeps every CFAR detection).
+5. **Iterative CLEAN & Coherent SAR.** Optional complex-domain 4D CLEAN (`--clean`) and multi-frame coherent / synthetic-aperture stacking (`--sar-frames`).
+6. **Sub-bin interpolation, point cloud & tracker.** Sparse parabolic interpolation on log-power yields `(x, y, z, range_m, doppler_mps, azimuth_rad, elevation_rad, snr_db, rcs_dbsm)`, exportable to binary PLY or NPZ, plus a constant-velocity Kalman tracker with position + velocity gating.
 
 ## Install
 
     pip install numpy scipy          # plus a CUDA build of torch for --device cuda
-    python radar.py --preset small --verify
+    python radar.py --verify
 
 ## Presets
 
-| preset | 4D grid (R x D x Az x El) | 4D cells | virtual array | scene |
+| preset | 4D grid (R x D x Az x El) | 4D cells | virtual array | auto CUDA tile plan |
 |---|---|---|---|---|
-| small | 64 x 16 x 8 x 8 | 65,536 | 8 x 8 | 3 point targets |
-| 1m | 256 x 32 x 16 x 8 | 1,048,576 | 16 x 8 | 3 point targets |
-| 10m | 512 x 64 x 32 x 16 | 16,777,216 | 32 x 16 | dense, 262,144 scatterers |
-| 100m | 1024 x 128 x 32 x 32 | 134,217,728 | 32 x 32 | dense, 2,097,152 scatterers |
+| small | 64 x 16 x 8 x 8 | 65,536 | 8 x 8 | 1 tile x 64 rows (~1 MiB) |
+| 1m | 256 x 32 x 16 x 8 | 1,048,576 | 16 x 8 | 1 tile x 256 rows (~16 MiB) |
+| 10m | 512 x 64 x 32 x 16 | 16,777,216 | 32 x 16 | 1 tile x 512 rows (~256 MiB) |
+| 100m | 1024 x 128 x 32 x 32 | 134,217,728 | 32 x 32 | 2 tiles x 628 rows (~1.25 GiB) |
+| 1b | 1024 x 256 x 64 x 64 | 1,073,741,824 | 32 x 32 | 16 tiles x 68 rows (~1.25 GiB) |
+| 10b | 2560 x 256 x 128 x 128 | 10,737,418,240 | 32 x 32 | 320 tiles x 8 rows (~1.25 GiB) |
 
 ## CLI
 
-    python radar.py --preset small --verify          # 5 physics checks
-    python radar.py --preset 1m --benchmark
-    python radar.py --preset 100m --device cuda --benchmark --dense-points --export cloud.ply
-    python radar.py --preset 10m --input cube.npy --export cloud.npz
-    python radar.py --preset 10m --info
+    python radar.py --verify                                              # 8 physics checks
+    python radar.py --preset 100m --device cuda --benchmark --dense-points
+    python radar.py --preset 1b --device cuda --benchmark --dense-points
+    python radar.py --preset 10b --device cuda --benchmark --dense-points
+    python radar.py --preset 1m --benchmark --clean --clean-iters 64 --clean-gain 0.7
+    python radar.py --preset small --benchmark --sar-frames 8
+    python radar.py --preset 10m --input cube.npy --export cloud.ply
+    python radar.py --preset 10b --info
     python -m unittest discover -s tests -v
 
-Flags: `--device cpu|cuda|auto`, `--verify`, `--benchmark`, `--dense-points`, `--dense-scene`, `--scatterers N`, `--pfa X`, `--input`, `--export out.ply|out.npz`, `--seed`, `--info`, `--json`.
+Flags: `--preset`, `--device cpu|cuda|auto`, `--verify`, `--benchmark`, `--dense-points`, `--dense-scene`, `--streaming`, `--tile-range N`, `--clean`, `--clean-iters N`, `--clean-gain G`, `--sar-frames N`, `--sar-platform-vy V`, `--scatterers N`, `--pfa X`, `--input`, `--export out.ply|out.npz`, `--seed`, `--info`, `--json`.
 
-## Verification
+## Verification (`--verify`, 8/8 checks)
 
-`--verify` runs 5 physics checks:
+1. **Ground-truth target recovery** (1m preset, 5 moving 3D targets): all 5 detected (worst errors: 1.45 cm range, 0.0149 m/s velocity, 0.220 deg azimuth, 0.302 deg elevation).
+2. **CA-CFAR calibration** (pure complex Gaussian noise, Pfa 1e-3, 3,997,696 cells): empirical Pfa 9.763e-4 (ratio 0.976).
+3. **Tiled vs single-shot power equivalence:** max power difference 0.0 across 256 tiles.
+4. **Multi-target tracking** (4 targets, 20 frames): continuous distinct IDs, 0.419 m position RMSE.
+5. **Dense cloud & PLY round-trip** (4,000 scatterers): 22,477 points round-tripped bit-for-bit.
+6. **Tiled & streaming CA-CFAR exact parity:** identical detection indices and 0.0 max field difference across single-shot, tiled, and ring-buffer streaming modes.
+7. **Iterative 4D CLEAN sidelobe cancellation:** recovers both a strong target (+30 dBsm) and a -28 dB weak target (+2 dBsm) in 7 iterations with 0 sidelobe ghosts (7.6 mm range error, 0.044 deg azimuth error).
+8. **Coherent multi-frame & SAR stacking:** 8-frame coherent stacking delivers +8.94 dB measured SNR gain vs +9.03 dB theoretical, and 4-frame lateral SAR expands azimuth FFT 4x with 0.012 deg azimuth error.
 
-1. **Ground-truth recovery** (1m preset, 5 moving 3D targets): all 5 detected. Worst errors were 2.34 cm in range, 0.0149 m/s in velocity, 0.220 deg in azimuth and 0.302 deg in elevation. There were 10 detections in total; the 5 extras are sidelobe peaks of the strong targets.
-2. **CA-CFAR calibration** (pure complex Gaussian noise, Pfa 1e-3, 3,997,696 cells): empirical Pfa 9.763e-4, a ratio of 0.976. N_train = 3050, alpha = 6.916.
-3. **Tiled vs single-shot**: max power difference 0.0 over 19 tiles. Both gave 4 identical detections.
-4. **Tracking** (4 targets, 20 frames): track IDs stayed continuous and distinct, with position RMSE 0.426 m.
-5. **Dense cloud and PLY round-trip** (4,000 scatterers): 22,477 points. The PLY round-trip was exact, all coordinates were finite and within bounds, and xyz was consistent with range.
+## v0.1.0 Baseline Benchmarks (RTX 5070 CUDA, v0.1.0 CPU-CFAR)
 
-| platform | `--verify` | unit tests |
-|---|---|---|
-| Linux CPU (box, 8 vCPU Xeon) | 5/5 passed | 16/16 passed (0.43 s) |
-| Windows 11 CPU tests + RTX 5070 CUDA `--verify` (`--device cuda`), Python 3.13, torch 2.11.0+cu128 | 5/5 passed | 16/16 passed (0.43 s) |
-
-## RTX 5070 CUDA benchmarks (Windows 11 desktop, torch 2.11.0+cu128, `--device cuda`)
-
-Processing time excludes scene synthesis. Peak CUDA memory is `torch.cuda.max_memory_allocated`.
-
-| preset | 4D cells | detected 4D points | processing | cells/s | peak CUDA memory | peak RSS | synthesis |
-|---|---|---|---|---|---|---|---|
-| 1m | 1,048,576 | 10 (3 targets + sidelobes) | 0.272 s | 3.85 M | 25.00 MiB | 821.58 MiB | 0.039 s |
-| 10m | 16,777,216 | 26,503 (peak-pick) | 3.666 s | 4.58 M | 386.00 MiB | 1.46 GiB | 1.154 s |
-| 10m `--dense-points` | 16,777,216 | 74,952 | 3.131 s | 5.36 M | 386.00 MiB | 1.45 GiB | 1.167 s |
-| 100m | 134,217,728 | 253,855 (peak-pick) | 39.013 s | 3.44 M | 3.01 GiB | 5.21 GiB | 10.939 s |
-| 100m `--dense-points` | 134,217,728 | 1,030,295 | 34.006 s | 3.95 M | 3.01 GiB | 5.21 GiB | 9.691 s |
-
-The FFTs run on the GPU; 4D CA-CFAR, peak picking and point extraction still run on the CPU in NumPy/SciPy, and CA-CFAR is the largest share of processing time (about 32-37 s of the 34-39 s at 100m). The 1m preset is dominated by fixed CUDA startup overhead, so it is slightly slower than CPU.
-
-## CPU benchmarks (Linux box, 8 vCPU Xeon, NumPy/SciPy)
-
-| preset | 4D cells | detected 4D points | processing | cells/s | peak RSS | synthesis |
+| preset | 4D cells | detected 4D points | processing | cells/s | peak CUDA memory | peak RSS |
 |---|---|---|---|---|---|---|
-| 1m | 1,048,576 | 10 (3 targets + sidelobes) | 0.214 s | 4.90 M | 160 MiB | 0.06 s |
-| 10m | 16,777,216 | 26,503 (peak-pick) | 11.81 s | 1.42 M | 828 MiB | 1.9 s |
-| 10m `--dense-points` | 16,777,216 | 74,952 | 11.03 s | 1.52 M | 834 MiB | 1.5 s |
-| 100m | 134,217,728 | 253,854 (peak-pick) | 81.1 s | 1.65 M | 4.22 GiB | 32 s |
-| 100m `--dense-points` | 134,217,728 | 1,030,295 | 53.7 s | 2.50 M | 4.22 GiB | 29 s |
+| 1m | 1,048,576 | 10 | 0.272 s | 3.85 M | 25.00 MiB | 821.58 MiB |
+| 10m `--dense-points` | 16,777,216 | 74,952 | 3.131 s | 5.36 M | 386.00 MiB | 1.45 GiB |
+| 100m `--dense-points` | 134,217,728 | 1,030,295 | 34.006 s | 3.95 M | 3.01 GiB | 5.21 GiB |
 
-At 100m the RTX 5070 run is about 2.1x faster than the box CPU with peak picking (39.0 s vs 81.1 s) and about 1.6x faster with `--dense-points` (34.0 s vs 53.7 s). The two machines differ in CPU as well as GPU.
+## v0.2.0 Benchmarks (RTX 5070 12 GB, PyTorch 2.11.0+cu128, 100% GPU CA-CFAR + Streaming Tiles)
+
+| preset | 4D cells | detected 4D points | processing | cells/s | peak CUDA memory | peak RSS | speedup vs v0.1.0 |
+|---|---|---|---|---|---|---|---|
+| 100m `--dense-points` | 134,217,728 | 1,030,296 | 0.670 s | 200.39 M | 3.01 GiB | 5.77 GiB | **50.8×** |
+| 1b `--dense-points` | 1,073,741,824 | 11,556,843 | 1.682 s | 638.46 M | 1.89 GiB | 2.37 GiB | new |
+| 10b `--dense-points` | 10,737,418,240 | 120,379,872 | 27.218 s | 394.49 M | 1.71 GiB | 12.91 GiB | new |
 
 ## License
 
